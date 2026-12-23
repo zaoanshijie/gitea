@@ -7,17 +7,17 @@
 
 | 项 | 值 |
 |---|---|
-| 基线版本 | `v28.4.0` |
+| 基线版本 | `v28.5.0` |
 | 改动分支 | `proxy-agent`（同时也是默认分支） |
-| 提交数 | 13 个（launcher / agent / gitproxy 超时 / docs+ci） |
+| 提交数 | 15 个（launcher / agent / gitproxy 超时 / 测试 / docs+ci） |
 | 改动文件 | 新增 27 个，修改 4 个（`policies.go` +7 行、`init.go` +5 行、`gitproxy/server.go` +25/-2 行、其测试 +26 行） |
-| 上游 tag | 完整 271 个（fork 时由 GitHub 服务端同步） |
+| 上游 tag | 完整 273 个（fork 时由 GitHub 服务端同步） |
 
 查看相对基线的差异：
 
 ```bash
-git log --oneline v28.4.0..proxy-agent
-git diff --stat v28.4.0..proxy-agent
+git log --oneline v28.5.0..proxy-agent
+git diff --stat v28.5.0..proxy-agent
 ```
 
 预期只有这些：
@@ -34,7 +34,7 @@ git diff --stat v28.4.0..proxy-agent
 
 ## 2. 升级到新版本
 
-以官方发布 `v28.5.0` 为例：
+以官方发布 `v28.6.0` 为例：
 
 ```bash
 git clone git@github.com:zaoanshijie/gitea.git
@@ -45,7 +45,7 @@ git fetch upstream --tags
 git checkout proxy-agent
 
 # 把改动提交整体挪到新 tag 上
-git rebase v28.5.0
+git rebase v28.6.0
 ```
 
 冲突几乎只会出现在这三处：
@@ -76,8 +76,8 @@ grep -n "launcher.Enabled()" modules/egress/policies.go
 
 # 4. 推送并让 CI 出包
 git push --force-with-lease origin proxy-agent
-git tag v28.5.0-proxy.1
-git push origin v28.5.0-proxy.1
+git tag v28.6.0-proxy.1
+git push origin v28.6.0-proxy.1
 ```
 
 tag 名必须是 `v<版本>-proxy.<序号>`，CI 会把它还原成 `<版本>` 写进二进制的 `main.Version`，
