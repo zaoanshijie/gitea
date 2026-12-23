@@ -9,7 +9,7 @@
 |---|---|
 | 基线版本 | `v28.5.0` |
 | 改动分支 | `proxy-agent`（同时也是默认分支） |
-| 提交数 | 15 个（launcher / agent / gitproxy 超时 / 测试 / docs+ci） |
+| 提交数 | 16 个（launcher / agent / gitproxy 超时 / 测试 / docs+ci） |
 | 改动文件 | 新增 27 个，修改 4 个（`policies.go` +7 行、`init.go` +5 行、`gitproxy/server.go` +25/-2 行、其测试 +26 行） |
 | 上游 tag | 完整 273 个（fork 时由 GitHub 服务端同步） |
 
