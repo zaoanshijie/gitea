@@ -276,11 +276,37 @@ SHA256SUMS
 （候选被 park 但核心没关）。proxy.5 起候选之间先 `stop` 再 `boot`，并在 `startCore`
 前用 `waitPortFree` 等待端口释放，该现象不再出现。
 
+## 6.3 28.5.0 升级回归
+
+rebase `v28.4.0 → v28.5.0` 零冲突（上游 45 个提交未触及本仓库改动的 4 个文件）；上游把
+`go.mod` 的工具链升到 `go1.27.5`，编译与测试统一用 1.27.5。
+
+| 检查 | 结果 |
+|---|---|
+| 单测 + 端到端（192.168.15.114，linux/amd64） | `go test ./modules/proxy/launcher/ ./cmd/proxyagent/ ./modules/egress/... ./services/gitproxy/ -count=1` 5 个包全过 |
+| 交叉编译 | amd64/arm64 × (gitea, agent) 4 个产物通过，ELF e_machine `3e00`/`b700` |
+| 冷启动（真实订阅 + sing-box 1.14.4） | 16:29:31 触发 → 16:29:56 ready（25s，38 KB/s）→ 迁移 201，27.8s |
+| 运行中复用 | 随后 3 次迁移 1.6s / 3.5s / 3.6s，未重启 agent |
+| 空闲回收（IDLE=30s） | `idle for 30s, exiting` → `exited after being idle`；17990/17991 关闭，实例 json/cache 已删，只剩 core 与 `agent.log` |
+| 再次按需拉起 | `mirror-sync` 触发 start → 17s ready → `mirror_updated` 更新 → 30s 后再次退出 |
+| 节点不可用时 | launcher 记 `Proxy agent unavailable (probe: ...)` 后回退直连，进程未卡死 |
+| 未设环境变量 | 同一二进制：`/api/v1/version` 200，日志 0 条 `Proxy agent`、0 条 `[F]` |
+
+已知问题（均非本次改动引入，仅影响测试环境）：
+
+- 节点对部分站点（本次是 github.com）间歇回 503：选点通过后 probe 仍可能失败并回退直连；
+  这是节点质量，不是 launcher 逻辑。
+- Windows 上 `services/gitproxy` 的 `TestRun` 会挂起（`git daemon --inetd` 走管道），
+  `services/migrations` 的 `TestRepositoryRestorer_GetPullRequestsStripsUnsafeCloneURL`
+  因 `file://C:\` 路径格式失败；两者在 Linux 上均通过。
+- `go test ./cmd/proxyagent/` 结束时测试直接 Kill agent，`fakecore` 子进程会残留；
+  生产路径由 launcher 按进程组回收（`proc_unix.go`），不受影响。
+
 ## 7. 未覆盖 / 已知限制
 
 | 项 | 说明 |
 |---|---|
-| Gitea 完整镜像流程 | 未在测试实例上跑端到端 mirror（需要外网仓库 + 较长时间），以 `git ls-remote` 等价验证 |
+| Gitea 完整镜像流程 | 28.5.0 回归在 114 上跑通了 gitea.com 的镜像迁移与 mirror-sync；GitHub 因节点当日间歇 503 未能稳定走通代理路径 |
 | arm64 真机运行 | 只验证了 ELF 架构与交叉编译产物，未在 arm 机器上跑 |
 | 订阅协议覆盖 | vless/vmess/trojan/ss；hysteria2、tuic 等未实现（会跳过，不影响其他节点） |
 | 空闲判定 | 依据 relay 的连接计数；若上层用 UDP 或长连接池，判定会偏保守（不会误杀） |
