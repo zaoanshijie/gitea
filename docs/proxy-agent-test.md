@@ -4,9 +4,9 @@
 
 | 项 | 值 |
 |---|---|
-| 编译 | Go 1.27.3（`GOOS=linux GOARCH=amd64/arm64`，`CGO_ENABLED=0`） |
+| 编译 | Go 1.27.5（`GOOS=linux GOARCH=amd64/arm64`，`CGO_ENABLED=0`） |
 | 单测运行 | Windows amd64 与 linux amd64 均通过 |
-| 真机 | 192.168.15.114，x86_64，4C/7G，无外网直连 |
+| 真机 | 192.168.15.114 / 192.168.15.144，x86_64，4C/7G |
 | 代理 | sing-box 1.14.4（linux-amd64） |
 | 订阅 | 真实商业订阅，49 个节点 |
 
@@ -17,7 +17,7 @@ go test ./modules/proxy/launcher/ -v
 go test ./cmd/proxyagent/ -v
 ```
 
-结果：`launcher` 14 个用例、`proxyagent` 21 个用例，全部通过。
+结果：`launcher` 20 个用例（另有 4 个 helper）、`proxyagent` 34 个用例，全部通过。
 
 ### 2.1 launcher（Gitea 侧）
 
@@ -29,8 +29,11 @@ go test ./cmd/proxyagent/ -v
 | `TestLoadUsesDefaultSkipList` | 默认跳过表包含 `gitee.com` |
 | `TestProxyForWithoutSupervisor` | 全局未设置 → 返回 nil（直连） |
 | `TestSupervisorStartsAndCaches` | **真实拉起子进程** → 探测通过 → 返回 socks URL → 第二次命中缓存不再拉起 |
-| `TestSupervisorFallsBackWhenProcessDies` | 子进程秒退 → 返回 nil 且进入冷却 |
-| `TestSupervisorFallsBackWhenBinaryMissing` | 命令不存在 → 返回 nil，不 panic |
+| `TestSupervisorFailsWhenProcessDies` | 子进程秒退 → 返回 error（不静默直连）且进入冷却 |
+| `TestSupervisorFailsWhenBinaryMissing` | 命令不存在 → 返回 error，不 panic |
+| `TestSupervisorRetriesWithFreshAgentAfterProbeFailure` | 首个 agent 探测失败 → 回收并换新 agent 重试成功 |
+| `TestProbeRequiresTwoConsecutiveTunnels` | 两次连续探测里第二次失败 → 不信任该节点 |
+| `TestReportFailureForgetsVerifiedTarget` | 隧道失败清缓存 → 下次重新探测并再次验证 |
 | `TestMatch` | 跳过关键字、`localhost`、私有/回环/链路本地 IP、公网 IP |
 | `TestMatchAllowList` | 白名单精确匹配与 `*.` 通配，不误放行 `api.github.com` |
 | `TestTargetHostPort` | 443/80/自定义端口的推导 |
@@ -61,7 +64,7 @@ go test ./cmd/proxyagent/ -v
 3. 空闲 2s 后进程**自行退出**，退出码 0
 
 `TestAgentExitsWhenNoNodeWorks`：订阅里全是死节点时，agent 在超时内以非 0 退出，
-供 Gitea 侧回退到直连。
+供 Gitea 侧快速失败（返回 502，不再静默直连）。
 
 ## 4. 真机验证
 
@@ -141,11 +144,11 @@ selection budget reached after 2 candidates
 fatal: Get "https://github.com/robots.txt": context deadline exceeded
 ```
 
-此时 agent 以非零码退出，launcher 立刻看到进程结束并回退直连，**不会** 让 git 卡在
-一个假可用的代理上。这一条是「失败要快」的直接验证。
+此时 agent 以非零码退出，launcher 立刻看到进程结束并返回错误（502 快速失败），**不会** 让 git 卡在
+一个假可用的代理或直连隧道上。这一条是「失败要快」的直接验证。
 
 `-start-budget` 默认 40s，`START_TIMEOUT` 默认 60s。节点抖动时可能吃满预算，
-但最终仍会选出一个能用的节点，不会回退成直连。
+但最终仍会选出一个能用的节点，不会静默直连。
 
 一例真实故障（proxy.2 时期，用于说明问题存在）：同一仓库连续三次迁移都在约 14MB 处
 报 `curl 92 HTTP/2 stream ... CANCEL`，选中的都是握手最快、实测仅 25 KB/s 的节点；
@@ -220,7 +223,7 @@ SHA256SUMS
 | `sing-box check -c agent-sing-box-<pid>-<n>.json` | `config OK`（`experimental.cache_file` 写法有效） |
 | agent 自身目录 | 未被创建 `sing-box/` 子目录，说明未以自身位置推断 |
 | 空闲退出（`IDLE=60s`） | 61s 后 agent 退出，`pgrep sing-box` 为空，无孤儿进程 |
-| 移除核心后触发同步 | agent 打印 `fatal: no sing-box binary found: expected /tmp/sc/sing-box/sing-box`，退出码 1；launcher 记 `falling back to a direct connection`；Gitea 首页仍 200 |
+| 移除核心后触发同步 | agent 打印 `fatal: no sing-box binary found: expected /tmp/sc/sing-box/sing-box`，退出码 1；launcher 记 `Proxy agent unavailable (start: ...)` 并返回 502 快速失败；Gitea 首页仍 200 |
 | 恢复核心后再同步 | `201`，1.5s，自动重新拉起 |
 
 ## 6.2 proxy.5 回归（实例隔离与就绪判定）
@@ -240,7 +243,7 @@ SHA256SUMS
 | `TestAgentRefusesANodeWithoutThroughput` | 节点能过健康检查但搬不动数据时，agent 拒绝服务并退出非 0 |
 | `TestAgentServesANodeThatMovesData` | 同一路径的正例：读到实体后正常就绪 |
 | `TestAgentScansCandidatesWithoutHoldingThePort` | 两个候选都能被探到，且不出现 `bind: address already in use` |
-| `TestDialTimeoutCoversTheColdStart` | 启用时拨号超时必须大于 start-timeout；未启用时为 0（官方行为） |
+| `TestDialTimeoutCoversTheColdStart` | 启用时拨号超时必须大于 start-timeout（覆盖两次启动）；未启用时为 0（官方行为） |
 | `TestSetDialTimeout` | gitproxy 的拨号与 CONNECT 超时可被抬高，非正值被忽略 |
 
 ### 真机（192.168.15.114，linux/amd64，真实订阅 + 真实 sing-box 1.14.4）
@@ -289,24 +292,50 @@ rebase `v28.4.0 → v28.5.0` 零冲突（上游 45 个提交未触及本仓库�
 | 运行中复用 | 随后 3 次迁移 1.6s / 3.5s / 3.6s，未重启 agent |
 | 空闲回收（IDLE=30s） | `idle for 30s, exiting` → `exited after being idle`；17990/17991 关闭，实例 json/cache 已删，只剩 core 与 `agent.log` |
 | 再次按需拉起 | `mirror-sync` 触发 start → 17s ready → `mirror_updated` 更新 → 30s 后再次退出 |
-| 节点不可用时 | launcher 记 `Proxy agent unavailable (probe: ...)` 后回退直连，进程未卡死 |
+| 节点不可用时 | launcher 记 `Proxy agent unavailable (probe: ...)` 后快速失败，进程未卡死 |
 | 未设环境变量 | 同一二进制：`/api/v1/version` 200，日志 0 条 `Proxy agent`、0 条 `[F]` |
 
 已知问题（均非本次改动引入，仅影响测试环境）：
 
-- 节点对部分站点（本次是 github.com）间歇回 503：选点通过后 probe 仍可能失败并回退直连；
-  这是节点质量，不是 launcher 逻辑。
+- 节点对部分站点（本次是 github.com）间歇回 503：选点通过后 probe 仍可能失败；
+  这是节点质量，不是 launcher 逻辑（29.0.0 起改为换实例重试 + 失败清缓存 + 快速失败，见 6.4）。
 - Windows 上 `services/gitproxy` 的 `TestRun` 会挂起（`git daemon --inetd` 走管道），
   `services/migrations` 的 `TestRepositoryRestorer_GetPullRequestsStripsUnsafeCloneURL`
   因 `file://C:\` 路径格式失败；两者在 Linux 上均通过。
 - `go test ./cmd/proxyagent/` 结束时测试直接 Kill agent，`fakecore` 子进程会残留；
   生产路径由 launcher 按进程组回收（`proc_unix.go`），不受影响。
 
+（以上条目保留 28.5.0 巡检时的记录；29.0.0 起相关行为见 6.4。）
+
 ## 7. 未覆盖 / 已知限制
 
 | 项 | 说明 |
 |---|---|
-| Gitea 完整镜像流程 | 28.5.0 回归在 114 上跑通了 gitea.com 的镜像迁移与 mirror-sync；GitHub 因节点当日间歇 503 未能稳定走通代理路径 |
+| Gitea 完整镜像流程 | 28.5.0 回归在 114 上跑通了 gitea.com 的镜像迁移与 mirror-sync；29.0.0 回归在 144 上跑通了 GitHub 镜像迁移、失败重试、快速失败与空闲回收 |
 | arm64 真机运行 | 只验证了 ELF 架构与交叉编译产物，未在 arm 机器上跑 |
 | 订阅协议覆盖 | vless/vmess/trojan/ss；hysteria2、tuic 等未实现（会跳过，不影响其他节点） |
 | 空闲判定 | 依据 relay 的连接计数；若上层用 UDP 或长连接池，判定会偏保守（不会误杀） |
+
+## 6.4 29.0.0 升级与失败处理回归
+
+上游 `v29.0.0` 基于 `main`（不是 `release/v28` 分支），直接 `git rebase v29.0.0` 会把
+release 分支上的 200 多个提交重放一遍；正确做法是 `git rebase --onto v29.0.0 v28.5.0 proxy-agent`。
+17 个提交里只有 `services/gitproxy/server_test.go` 冲突（上游新增 `policy.RuleSpec` 辅助函数），
+手工保留双方后补回丢失的 `}`。上游重写了 `modules/egress/policy` 的规则接口，但
+`gitProxySelector()` 结构未变，`launcher.ProxyFor` 插入点仍在 `[proxy] PROXY_URL` 之后。
+
+本次同时修复了 28.5.0 线上巡检发现的问题（失败回退直连、坏节点不换、单次探测就信任）：
+
+| 检查 | 结果（192.168.15.144，linux/amd64，Go 1.27.5，sing-box 1.14.12，真实订阅） |
+|---|---|
+| gofmt / go vet | 改动文件无输出 |
+| 单测 + 端到端 | `go test ./modules/proxy/launcher/ ./cmd/proxyagent/ ./modules/egress/... ./services/gitproxy/ -count=1` 5 个包全过（launcher 20 例 / proxyagent 34 例） |
+| 冷启动 + 探测失败重试 + 迁移 | 17:19:24 start（pid 52172，8s ready，JP 东京03 218 KB/s）→ 17:19:32 探针失败 `general SOCKS server failure` → 回收并换新 agent（pid 52201，17:19:42 ready，US 02 116 KB/s）→ 探针通过 → `POST /api/v1/repos/migrate` **201**，总计 77s（含两次启动）；仓库落盘 `hello-world.git`，3 个分支 |
+| 主动停止日志 | 旧实例 17:19:44 `stopped by supervisor`（不再误记为 replaced） |
+| 空闲回收（IDLE=90s） | 17:20:41 最后请求 → 17:22:12 `idle for 1m31s, exiting` → `exited after being idle`；17890/17891 关闭，实例 json/cache 已删，只剩 `sing-box` 与 `agent.log` |
+| 代理不可用时快速失败 | 订阅指向 `http://127.0.0.1:1/bad-sub`：agent 立即退出并打印 `exit status 1`，launcher 记 `Proxy agent unavailable (start: ...)`，迁移 **45ms** 返回 HTTP 422 与 `CONNECT tunnel failed, response 502`，无挂起 |
+| 未设环境变量 | 同一二进制：`/api/v1/version` 200，0 条 `Proxy agent` 日志、0 条 `[F]` |
+
+与 28.5.0 的对比：旧逻辑在探针失败后会直连；受限网络里直连 TCP 能连上但 TLS 永久卡住，
+导致迁移任务一直停在 `Running`（108 上实测）。新逻辑重试一次后快速返回 502，
+并且经代理拨号失败会清掉 `verified` 缓存，下一次请求重新选点。

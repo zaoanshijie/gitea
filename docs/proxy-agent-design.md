@@ -1,4 +1,4 @@
-# 设计文档：Gitea 按需代理（28.5.0）
+# 设计文档：Gitea 按需代理（29.0.0）
 
 ## 1. 目标与约束
 
@@ -36,7 +36,7 @@ git 子进程  ──http.proxy──▶  127.0.0.1:<随机端口>（services/gi
 | `modules/proxy/launcher/launcher.go` | 新增，进程托管与探测 |
 | `modules/proxy/launcher/proc_{unix,windows}.go` | 新增，进程组与权限差异 |
 | `modules/egress/policies.go` | +7 行，插入一个分支 |
-| `services/gitproxy/server.go` | +25/-2 行，拨号/CONNECT 超时改为可配置（默认仍是 30s） |
+| `services/gitproxy/server.go` | 拨号/CONNECT 超时改为可配置（默认仍是 30s）；代理拨号失败时调用 `launcher.ReportFailure` |
 | `routers/init.go` | +5 行，初始化与超时联调 |
 
 `git` 的任何调用点都没有改动。
@@ -45,7 +45,10 @@ git 子进程  ──http.proxy──▶  127.0.0.1:<随机端口>（services/gi
 在 30 秒（`proxyDialer.Timeout` 与 `handleConnect` 的 30s 上下文），而冷启动要拉订阅、
 排序、测速，实测 14~40 秒。不放开这两处，冷启动一旦超过 30 秒，第一个 git 请求就收到
 `CONNECT tunnel failed, response 504`，而代理几秒后就好了。现在 launcher 启动时把它调到
-`START_TIMEOUT + 15s`（所以还是只在配置了才生效），默认值不变。
+`2 * START_TIMEOUT + 15s`（覆盖一次重试，所以还是只在配置了才生效），默认值不变。
+
+`launcher.ReportFailure(host)` 在直连/隧道拨号失败时清掉该 host 的验证缓存，
+下一次请求会重新探测并换节点，而不是继续使用同一个坏节点直到 TTL 过期。
 
 ## 3. 兼容性保证
 
@@ -55,8 +58,10 @@ git 子进程  ──http.proxy──▶  127.0.0.1:<随机端口>（services/gi
    `launcher.Enabled()` 为 false，选择器保持原样。
 2. **设置但非法**（命令不存在/不是绝对路径/不可执行、端口越界、超时非正数）→
    `Load()` 返回错误，`Init` 只打一条 `[W]` 日志，全局 supervisor 保持为空。
-3. **运行时失败**（进程起不来、探测失败、连接断开）→ `ProxyFor` 返回 `nil`，
-   即「这次直连」，**永不返回 error**。
+3. **运行时失败**（进程起不来、探测失败、连接断开）→ 匹配到代理的 host **不再静默直连**：
+   launcher 会先换一个新 agent 重试一次（探测失败时），仍失败则返回 error，由 gitproxy
+   返回 502 快速失败。只有未匹配代理的 host（local / 跳过 / 白名单外）才直接返回 `nil`。
+   原因是直连在受限网络里常常能完成 TCP 连接却卡死在 TLS 握手，重试失败变成无限挂起。
 
 实测（同一台机器、同一个二进制、sqlite 实例）：
 
@@ -103,8 +108,8 @@ agent 侧解析顺序：显式 `-core`/`CORE` → `<BASE_DIR>/sing-box/sing-box`
 显式指定但文件不存在时**直接报错**，不会静默改用别的（否则打错字很难发现）。
 
 数据目录是唯一可以降级的东西：不可创建或不可写时换用临时目录并打警告，代理照常工作，
-只是缓存每次重建。核心找不到则 agent 退出，launcher 记录警告并回退直连——Gitea 本身
-不受影响，这也符合「代理出问题不能影响官方行为」这条底线。
+只是缓存每次重建。核心找不到则 agent 退出，launcher 记录警告并对这次请求快速失败（返回 502），
+Gitea 首页与其他非代理功能不受影响，这也符合「代理出问题不能影响官方行为」这条底线。
 
 ## 5. 生命周期
 
@@ -114,17 +119,19 @@ agent 侧解析顺序：显式 `-core`/`CORE` → `<BASE_DIR>/sing-box/sing-box`
    第一次有非跳过 host 的 git 请求                                 空闲 90s
         │                                                               │
         ▼                                                               │
-   Starting ──agent 报 ready──▶ Probing（SOCKS5 CONNECT 到目标）──▶ Ready ┘
+   Starting ──agent 报 ready──▶ Probing（连续 2 次 SOCKS5 CONNECT）──▶ Ready ┘
         │                             │
-   超时/失败                     探测失败
-        │                             │
+   超时/退出                     探测失败 → 回收后换新 agent 重试（最多 2 次）
+        │                             │ 仍失败
         ▼                             ▼
-   Cooldown 30s（期间直连）◀────────────┘
+   Cooldown 30s             返回 error（快速失败 502，不再静默直连）
 ```
 
 - **启动条件**：`ENABLED` && host 未被跳过 && 无存活进程 && 不在冷却期。
 - **停止条件**：agent 侧由 relay 统计连接数，空闲 `IDLE` 后自行退出；或 Gitea 退出（
-  `context.AfterFunc`）；或启动/探测失败立即回收。
+  `context.AfterFunc`）；或启动/探测失败立即回收（日志 `stopped by supervisor`）。
+- **探测**：连续 2 次 SOCKS5 CONNECT 都成功才缓存。
+- **失败换节点**：请求经代理拨号失败时 `ReportFailure` 清掉缓存，下次请求重新探测，探测失败则换新实例重新选点。
 - **单例**：`startMu` 串行化冷启动，一批并发 mirror 只会拉起一个进程。
 - **就绪判定**：以 agent 自己打印的 `ready listen=...` 行为准，不看端口是否可连。
   端口可连是进程无关的信号——旧实例还在退出时端口仍可连，新启动会误判「已就绪」，
@@ -188,7 +195,7 @@ agent 侧解析顺序：显式 `-core`/`CORE` → `<BASE_DIR>/sing-box/sing-box`
 所以现在加了一条硬规则（`-require-speed`，默认开）：
 
 - 只要有候选**真的读到了字节**，就只在有测量值的候选里选最快的；
-- 所有候选都测不到吞吐时**拒绝服务**，让 launcher 回退直连并进入冷却，而不是挂一条死隧道。
+- 所有候选都测不到吞吐时**拒绝服务**（agent 非零退出），launcher 快速失败并进入冷却，而不是挂一条死隧道或静默直连。
 
 兜底不是二选一：`-require-speed=false` 可恢复旧行为（仍然只在没有任何测量值时使用
 「能连但测不到速」的节点），用于少数目标确实无法被探针读取的场景。
@@ -220,12 +227,12 @@ HTTPS 远端拿不到路径是协议决定的：git 先发 `CONNECT github.com:4
 经代理 3.7s 通过）。只是这个数值是噪音，等于「哪个节点先回了实体就选谁」，没有带宽排序意义。
 
 只有**真的一字节不回**的目标（纯 204/HEAD，或所有节点对该目标都 5xx）才会因为
-`-require-speed` 整体回退直连。确实需要给这类 host 走代理时，见下面的开关说明。
+`-require-speed` 整体判定无可用节点并快速失败。确实需要给这类 host 走代理时，见下面的开关说明。
 想让这类目标也有带宽排序，可以在 `app.ini` 里改用 `http://` 形式的 clone 地址
 （那样 launcher 能还原出完整的 `<repo>/info/refs`），或把 `-check-url` 指到一个该 host 上
 确实返回大实体的地址。
 
-注意 `-require-speed` 默认开启后，这类「探针读不到实体」的目标会**整体回退直连**
+注意 `-require-speed` 默认开启后，这类「探针读不到实体」的目标会被判为无可用节点而快速失败
 （因为没有任何候选拿到测量值）。确实需要给这类 host 走代理时，用环境变量关掉这条规则：
 
 ```ini
@@ -301,7 +308,8 @@ GITEA_PROXY_AGENT_ARGS=-listen {addr} -idle {idle} -require-speed=false
 ## 9. 与上游同步的成本
 
 新增代码全部在 `modules/proxy/launcher/` 与 `cmd/proxyagent/`，对上游文件的修改只有
-`modules/egress/policies.go`（10 行）与 `routers/init.go`（2 行）。
+`modules/egress/policies.go`（+7 行）、`routers/init.go`（+5 行）与
+`services/gitproxy/server.go`（超时可配置 + `ReportFailure` 调用）。
 
 升级 Gitea 时：把 `modules/proxy/launcher/` 原样带入，重新把两个分支点接上即可。
 若上游 `gitProxySelector()` 签名变化，只需保证 `return launcher.ProxyFor, nil` 这一句仍在
