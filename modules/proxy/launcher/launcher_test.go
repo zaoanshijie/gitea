@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -19,6 +21,7 @@ import (
 var helperListen = flag.String("launcher-helper-listen", "", "internal: serve a fake socks endpoint")
 var helperExit = flag.Bool("launcher-helper-exit", false, "internal: exit immediately")
 var helperReady = flag.String("launcher-helper-ready", "", "internal: announce readiness without listening")
+var helperFlaky = flag.String("launcher-helper-flaky", "", "internal: reject the first probe, then serve")
 
 // TestHelperSocks doubles as a fake SOCKS5 endpoint when the supervisor spawns
 // this very test binary. It is a no-op during a normal test run.
@@ -31,6 +34,48 @@ func TestHelperSocks(t *testing.T) {
 		os.Exit(2)
 	}
 	serveSocks(ln)
+}
+
+// TestHelperFlakySocks refuses tunnels on its first start and serves them on
+// the next, so a test can watch the supervisor replace an agent that failed
+// the probe.
+func TestHelperFlakySocks(t *testing.T) {
+	if *helperListen == "" || *helperFlaky == "" {
+		return
+	}
+	fresh := false
+	if _, err := os.Stat(*helperFlaky); err != nil {
+		fresh = os.WriteFile(*helperFlaky, []byte("1"), 0o600) == nil
+	}
+	ln, err := net.Listen("tcp", *helperListen)
+	if err != nil {
+		os.Exit(2)
+	}
+	if fresh {
+		serveRejectingSocks(ln)
+		return
+	}
+	serveSocks(ln)
+}
+
+func serveRejectingSocks(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(conn net.Conn) {
+			defer conn.Close()
+			buf := make([]byte, 512)
+			if _, err := io.ReadFull(conn, buf[:2]); err != nil {
+				return
+			}
+			if _, err := io.ReadFull(conn, buf[:int(buf[1])]); err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte{5, 5}) // no acceptable auth method
+		}(conn)
+	}
 }
 
 func TestHelperExit(t *testing.T) {
@@ -159,7 +204,10 @@ func TestSupervisorStartsAndCaches(t *testing.T) {
 	s := newTestSupervisor(addr, "-test.run=^TestHelperSocks$", "-launcher-helper-listen", addr)
 	defer s.stop()
 
-	got := s.proxyFor(githubRequest())
+	got, err := s.proxyFor(githubRequest())
+	if err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
 	if got == nil {
 		t.Fatal("expected the proxy to be used once the endpoint answers")
 	}
@@ -172,35 +220,123 @@ func TestSupervisorStartsAndCaches(t *testing.T) {
 
 	// The second call must reuse the cache instead of spawning again.
 	first := s.proc
-	if second := s.proxyFor(githubRequest()); second == nil {
-		t.Fatal("expected the cached proxy to be returned")
+	if second, err := s.proxyFor(githubRequest()); err != nil || second == nil {
+		t.Fatalf("expected the cached proxy to be returned, got %v, %v", second, err)
 	}
 	if s.proc != first {
 		t.Error("the supervisor should not spawn a second process")
 	}
 }
 
-func TestSupervisorFallsBackWhenProcessDies(t *testing.T) {
+func TestSupervisorFailsWhenProcessDies(t *testing.T) {
 	addr := freeAddr(t)
 	s := newTestSupervisor(addr, "-test.run=^TestHelperExit$", "-launcher-helper-exit")
 	s.cfg.StartTimeout = 2 * time.Second
 	defer s.stop()
 
-	if got := s.proxyFor(githubRequest()); got != nil {
-		t.Fatalf("expected a direct connection, got %v", got)
+	got, err := s.proxyFor(githubRequest())
+	if err == nil {
+		t.Fatal("a matched host must not silently fall back to direct")
+	}
+	if got != nil {
+		t.Fatalf("expected no proxy, got %v", got)
 	}
 	if !s.coolUntil.After(time.Now()) {
 		t.Error("a failed start should trigger a cooldown")
 	}
 }
 
-func TestSupervisorFallsBackWhenBinaryMissing(t *testing.T) {
+func TestSupervisorFailsWhenBinaryMissing(t *testing.T) {
 	addr := freeAddr(t)
 	s := newTestSupervisor(addr, "-test.run=^TestHelperSocks$", "-launcher-helper-listen", addr)
 	s.cfg.Command = "/nonexistent/definitely-not-here"
 
-	if got := s.proxyFor(githubRequest()); got != nil {
-		t.Fatalf("expected a direct connection, got %v", got)
+	got, err := s.proxyFor(githubRequest())
+	if err == nil {
+		t.Fatal("a matched host must not silently fall back to direct")
+	}
+	if got != nil {
+		t.Fatalf("expected no proxy, got %v", got)
+	}
+}
+
+func TestSupervisorRetriesWithFreshAgentAfterProbeFailure(t *testing.T) {
+	addr := freeAddr(t)
+	marker := filepath.Join(t.TempDir(), "first")
+	s := newTestSupervisor(addr, "-test.run=^TestHelperFlakySocks$", "-launcher-helper-listen", addr, "-launcher-helper-flaky", marker)
+	s.cfg.ProbeTimeout = time.Second
+	defer s.stop()
+
+	got, err := s.proxyFor(githubRequest())
+	if err != nil {
+		t.Fatalf("the second agent should have served the request: %v", err)
+	}
+	if got == nil {
+		t.Fatal("expected the proxy to be used after a retry")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Error("the first agent should have been started and then replaced")
+	}
+	if !s.recentlyVerified("github.com:443") {
+		t.Error("the replacement should be verified")
+	}
+}
+
+func TestProbeRequiresTwoConsecutiveTunnels(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if accepted.Add(1) == 2 {
+				go func(conn net.Conn) {
+					defer conn.Close()
+					buf := make([]byte, 512)
+					_, _ = io.ReadFull(conn, buf[:2])
+					_, _ = io.ReadFull(conn, buf[:int(buf[1])])
+					_, _ = conn.Write([]byte{5, 5})
+				}(conn)
+				continue
+			}
+			go handleSocks(conn)
+		}
+	}()
+
+	s := &Supervisor{cfg: Config{ListenAddr: ln.Addr().String(), ProbeTimeout: time.Second}}
+	if err := s.probeConsecutive("github.com:443"); err == nil {
+		t.Fatal("a node that fails the second tunnel must not be trusted")
+	}
+}
+
+func TestReportFailureForgetsVerifiedTarget(t *testing.T) {
+	addr := freeAddr(t)
+	s := newTestSupervisor(addr, "-test.run=^TestHelperSocks$", "-launcher-helper-listen", addr)
+	old := global.Swap(s)
+	defer global.Store(old)
+	defer s.stop()
+
+	if _, err := s.proxyFor(githubRequest()); err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
+	if !s.recentlyVerified("github.com:443") {
+		t.Fatal("expected the target to be verified")
+	}
+	ReportFailure("github.com:443")
+	if s.recentlyVerified("github.com:443") {
+		t.Error("a failed tunnel must clear the verification")
+	}
+	if _, err := s.proxyFor(githubRequest()); err != nil {
+		t.Fatalf("re-probing a healthy agent failed: %v", err)
+	}
+	if !s.recentlyVerified("github.com:443") {
+		t.Error("the next request should verify the target again")
 	}
 }
 
@@ -233,14 +369,14 @@ func TestRetargetWaitsForTheOldInstance(t *testing.T) {
 	s := newTestSupervisor(addr, "-test.run=^TestHelperSocks$", "-launcher-helper-listen", addr)
 	defer s.stop()
 
-	if got := s.proxyFor(githubRequest()); got == nil {
-		t.Fatal("expected the proxy to be used")
+	if got, err := s.proxyFor(githubRequest()); err != nil || got == nil {
+		t.Fatalf("expected the proxy to be used, got %v, %v", got, err)
 	}
 	first := s.proc
 
 	other := &http.Request{URL: &url.URL{Scheme: "https", Host: "gitlab.freedesktop.org"}}
-	if got := s.proxyFor(other); got == nil {
-		t.Fatal("expected the proxy after retargeting")
+	if got, err := s.proxyFor(other); err != nil || got == nil {
+		t.Fatalf("expected the proxy after retargeting, got %v, %v", got, err)
 	}
 	if s.proc == first {
 		t.Fatal("retargeting must start a new agent")

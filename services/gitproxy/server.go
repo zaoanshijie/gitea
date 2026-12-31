@@ -30,6 +30,7 @@ import (
 	"gitea.dev/modules/egress/policy"
 	"gitea.dev/modules/git/gitcmd"
 	"gitea.dev/modules/log"
+	"gitea.dev/modules/proxy/launcher"
 	"gitea.dev/modules/setting"
 	"gitea.dev/modules/util"
 
@@ -295,9 +296,19 @@ func (s *server) dialUpstream(ctx context.Context, target string) (net.Conn, err
 		if !ok {
 			return nil, errors.New("egress: socks dialer lacks context support")
 		}
-		return ctxDialer.DialContext(ctx, "tcp", target)
+		conn, err := ctxDialer.DialContext(ctx, "tcp", target)
+		if err != nil {
+			// A tunnel refused by the proxy usually means the selected node cannot
+			// reach this host; drop the verification so the next request re-selects.
+			launcher.ReportFailure(target)
+		}
+		return conn, err
 	default:
-		return s.connectVia(ctx, proxyURL, target)
+		conn, err := s.connectVia(ctx, proxyURL, target)
+		if err != nil {
+			launcher.ReportFailure(target)
+		}
+		return conn, err
 	}
 }
 

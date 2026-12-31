@@ -108,15 +108,16 @@ func Enabled() bool { return global.Load() != nil }
 //
 // The first dial of a cold start also waits for the agent to fetch its
 // subscription, rank the nodes and measure a few of them, which regularly takes
-// 20-40s. Gitea's git proxy gives up after 30s by default and answers 504, so
-// the caller raises its dial timeout to this value. Zero means "keep the
-// official behaviour".
+// 20-40s. A probe failure discards that agent and starts another one, so the
+// budget covers two starts. Gitea's git proxy gives up after 30s by default and
+// answers 504, so the caller raises its dial timeout to this value. Zero means
+// "keep the official behaviour".
 func DialTimeout() time.Duration {
 	s := global.Load()
 	if s == nil {
 		return 0
 	}
-	d := s.cfg.StartTimeout + 15*time.Second
+	d := 2*s.cfg.StartTimeout + 15*time.Second
 	if d > 5*time.Minute {
 		d = 5 * time.Minute
 	}
@@ -132,26 +133,38 @@ func Shutdown() {
 
 // ProxyFor is the hook handed to the egress policy.
 //
-// A nil URL means "dial directly", which is both the disabled case and the
-// fallback case. It never returns an error so an unhealthy proxy can never turn
-// a working git remote into a failure.
+// A nil URL means "dial directly" and is only returned for hosts this
+// supervisor does not handle (local or skipped ones). For a matched host the
+// proxy is the only way out: when it cannot serve, an error makes the caller
+// fail fast instead of silently dialing a direct connection that may connect
+// and then hang forever.
 func ProxyFor(req *http.Request) (*url.URL, error) {
 	s := global.Load()
 	if s == nil || req == nil || req.URL == nil {
 		return nil, nil
 	}
-	return s.proxyFor(req), nil
+	return s.proxyFor(req)
 }
 
-func (s *Supervisor) proxyFor(req *http.Request) *url.URL {
+// startAttempts is how many fresh agents a request may try: a node that passes
+// the agent's own selection can still refuse the first real tunnel, and a
+// second agent usually lands on another candidate.
+const startAttempts = 2
+
+// probeSamples is how many consecutive tunnels must succeed before a host is
+// trusted: a node that answers once and then fails is the common cause of the
+// intermittent 502 bursts.
+const probeSamples = 2
+
+func (s *Supervisor) proxyFor(req *http.Request) (*url.URL, error) {
 	host, port := targetHostPort(req)
 	if host == "" || !s.match(host) {
-		return nil
+		return nil, nil
 	}
 	key := net.JoinHostPort(host, port)
 
 	if s.recentlyVerified(key) {
-		return s.cfg.ProxyURL
+		return s.cfg.ProxyURL, nil
 	}
 
 	s.startMu.Lock()
@@ -159,7 +172,7 @@ func (s *Supervisor) proxyFor(req *http.Request) *url.URL {
 
 	// Another request may have finished the probe while we waited.
 	if s.recentlyVerified(key) {
-		return s.cfg.ProxyURL
+		return s.cfg.ProxyURL, nil
 	}
 
 	// A repository URL measures much better than a bare host: git servers
@@ -169,27 +182,66 @@ func (s *Supervisor) proxyFor(req *http.Request) *url.URL {
 		target = key
 	}
 
-	if err := s.ensureRunningLocked(host, target); err != nil {
-		s.warnThrottled("start", err)
-		return nil
-	}
-
-	started := s.proc
-	probeCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ProbeTimeout)
-	defer cancel()
-	if err := probeSOCKS5(probeCtx, s.cfg.ListenAddr, key); err != nil {
-		s.warnThrottled("probe", fmt.Errorf("%s: %w", key, err))
-		// Only drop the instance that failed the probe: a retarget may have
-		// replaced it while the probe was running, and killing the replacement
-		// would throw away a working agent.
-		if s.proc == started {
-			s.stopLocked()
+	var lastErr error
+	for range startAttempts {
+		if err := s.ensureRunningLocked(host, target); err != nil {
+			s.warnThrottled("start", err)
+			return nil, fmt.Errorf("proxy agent unavailable for %s: %w", host, err)
 		}
-		return nil
-	}
 
-	s.markVerified(key)
-	return s.cfg.ProxyURL
+		started := s.proc
+		if err := s.probeConsecutive(key); err != nil {
+			lastErr = fmt.Errorf("%s: %w", key, err)
+			s.warnThrottled("probe", lastErr)
+			// Only drop the instance that failed the probe: a retarget may have
+			// replaced it while the probe was running, and killing the
+			// replacement would throw away a working agent.
+			if s.proc == started {
+				s.stopLocked()
+			}
+			continue
+		}
+
+		s.markVerified(key)
+		return s.cfg.ProxyURL, nil
+	}
+	return nil, fmt.Errorf("proxy agent unavailable for %s: %w", host, lastErr)
+}
+
+func (s *Supervisor) probeConsecutive(key string) error {
+	for range probeSamples {
+		probeCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ProbeTimeout)
+		err := probeSOCKS5(probeCtx, s.cfg.ListenAddr, key)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReportFailure forgets a verified target after a tunnelled connection failed,
+// so the next request probes again and replaces a node that went bad instead of
+// reusing it until its TTL runs out. host may carry a port.
+func ReportFailure(host string) {
+	s := global.Load()
+	if s == nil {
+		return
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" {
+		return
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	for key := range s.verified {
+		if h, _, err := net.SplitHostPort(key); err == nil && strings.EqualFold(h, host) {
+			delete(s.verified, key)
+		}
+	}
 }
 
 func (s *Supervisor) ensureRunningLocked(host, target string) error {
@@ -309,7 +361,7 @@ func (s *Supervisor) reap(p *proc) {
 	s.startMu.Unlock()
 
 	if !current {
-		log.Info("Proxy agent pid=%d exited after being replaced", p.cmd.Process.Pid)
+		log.Info("Proxy agent pid=%d stopped by supervisor", p.cmd.Process.Pid)
 		return
 	}
 	if p.err != nil {
@@ -396,7 +448,7 @@ func (s *Supervisor) warnThrottled(stage string, err error) {
 		return
 	}
 	s.lastLog, s.lastLogAt = msg, now
-	log.Warn("Proxy agent unavailable (%s), falling back to a direct connection", msg)
+	log.Warn("Proxy agent unavailable (%s)", msg)
 }
 
 // match decides whether a host is worth proxying.
