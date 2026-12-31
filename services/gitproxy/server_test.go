@@ -574,6 +574,7 @@ func mustRules(specs ...policy.RuleSpec) []policy.Rule {
 		rules = append(rules, mustEgressRule(spec))
 	}
 	return rules
+}
 
 // TestSetDialTimeout documents the contract the on-demand launcher relies on:
 // the timeout may be raised, and a non-positive value keeps the official one.
